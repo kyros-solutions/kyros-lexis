@@ -76,6 +76,14 @@ except Exception:
     print("ERROR: The 'openai' package is required. Install via: pip install openai", file=sys.stderr)
     raise
 
+# ---- Webhook correlation ----
+# Stores response.id -> context for webhook progress tracking
+RESPONSE_INDEX = {}
+# Per-run identifier to group events
+CURRENT_RUN_ID = os.getenv("RUN_ID", f"run_{int(time.time())}")
+# Maps source text to slide/paragraph positions
+TEXT_CONTEXT_INDEX = {}
+
 # ---- Regex helpers ----
 JP_CORE = r'\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff'
 CJK_PUNCT = r'\u3000-\u303f'
@@ -316,6 +324,27 @@ def _use_responses_api(model: str) -> bool:
     # Prefer Responses API for latest models like gpt-5 family
     return m.startswith("gpt-5") or os.getenv("OPENAI_USE_RESPONSES") == "1"
 
+ feature/webhook-progress-tracking
+def _responses_create_compat(client, *, model, sys_prompt, user_payload, temperature=0.6):
+    import json, logging
+    kwargs = {
+      "model": model,
+      "input": [
+        {"role": "system", "content": [{"type": "input_text", "text": sys_prompt}]},
+        {"role": "user",   "content": [{"type": "input_text", "text": json.dumps(user_payload, ensure_ascii=False)}]},
+      ],
+      "reasoning": {"effort": ( "minimal" if model.startswith("gpt-5-mini") else os.getenv("OPENAI_REASONING_EFFORT","high"))},
+      "temperature": temperature,
+      # DO NOT set response_format here; some SDKs/models reject it
+      "text": {"verbosity": "low"},
+    }
+    try:
+        return client.responses.create(**kwargs)
+    except TypeError as e:
+        if "response_format" in str(e) or "unexpected keyword" in str(e):
+            logging.warning("Responses API: retrying without response_format (already omitted).")
+            return client.responses.create(**kwargs)
+=======
 def make_array_schema(expected_len: int | None):
     """Build a strict JSON Schema for string arrays."""
     return {
@@ -362,6 +391,7 @@ def _responses_create(client, model: str, sys_prompt: str, user_payload: dict, t
                 content = None
         return content.strip() if content else ""
     except Exception:
+ main
         raise
 
 def _chat_create(client, model: str, sys_prompt: str, user_payload: dict, temperature: float):
@@ -580,9 +610,9 @@ Text to shorten:
                 reasoning_effort="high",
                 text={"verbosity": "low"}, 
                 input=[{"role": "user", "content": prompt}],
-                response_format={"type": "text"},
                 temperature=0.2,
             )
+            RESPONSE_INDEX[resp.id] = {"batch_id": CURRENT_RUN_ID, "stage": "condense"}
             content = getattr(resp, "output_text", None)
             if not content and getattr(resp, "output", None):
                 try:
@@ -973,7 +1003,26 @@ def batch_translate(client, model: str, items, glossary, offline_mode=False):
     for attempt in range(3):
         try:
             if use_responses:
-                content = _responses_create(client, model, sys_prompt, user_payload, temperature)
+                resp = _responses_create_compat(client, model=model, sys_prompt=sys_prompt, user_payload=user_payload, temperature=temperature)
+                # Record response ID for webhook correlation
+                RESPONSE_INDEX[resp.id] = {
+                    "batch_id": CURRENT_RUN_ID,
+                    "items": [
+                        {
+                            "text": s,
+                            "contexts": TEXT_CONTEXT_INDEX.get(s, []),
+                        }
+                        for s in items
+                    ],
+                }
+                content = getattr(resp, "output_text", None)
+                if callable(content): content = content()
+                if not content and getattr(resp, "choices", None):
+                    content = resp.choices[0].message.content
+                if not content and getattr(resp, "output", None):
+                    try: content = resp.output[0].content[0].text
+                    except Exception: content = None
+                content = (content or "").strip()
             else:
                 content = _chat_create(client, model, sys_prompt, user_payload, temperature)
         except Exception:
@@ -1125,7 +1174,7 @@ def batch_translate(client, model: str, items, glossary, offline_mode=False):
             time.sleep(1 + attempt)
             continue
 
-    return items
+    raise RuntimeError("Model did not return valid JSON array; aborting.")
 
 async def translate_batch(items, attempt=1, args=None, client=None, model=None, glossary=None, idx=None, json_debug_dir=None):
     """Translate a single batch with retry and split logic."""
@@ -1396,10 +1445,38 @@ def main():
     
     logging.info(f"Extracted {len(paras)} paragraphs from {len(slide_files)} slides")
 
+    # Index contexts for webhook correlation
+    for sf, idx, jp in paras:
+        if JP_ANY.search(jp):
+            TEXT_CONTEXT_INDEX.setdefault(jp, []).append({"slide": sf, "shape": None, "para": idx})
+
     src_strings = [t for _, _, t in paras if JP_ANY.search(t)]
     uniq = list(dict.fromkeys(src_strings))
     # Treat identity-mapped entries as missing to avoid caching failures where source == target
     missing = [s for s in uniq if s not in cache or cache.get(s) == s]
+ feature/webhook-progress-tracking
+
+    i = 0
+    calls = 0
+    total_batches = (len(missing) + args.batch - 1) // args.batch
+    last_update = time.time()
+    
+    while i < len(missing):
+        batch = missing[i:i+args.batch]
+        current_batch = calls + 1
+        
+        # Print progress at start and every 30 seconds
+        current_time = time.time()
+        if current_batch == 1 or (current_time - last_update) >= 30:
+            print(f"Processing batch {current_batch}/{total_batches} ({len(batch)} items)...")
+            last_update = current_time
+            
+        out = batch_translate(client, args.model, batch, glossary)
+        calls += 1
+        for s, t in zip(batch, out):
+            cache[s] = t
+        i += args.batch
+=======
     
     logging.info(f"Found {len(src_strings)} Japanese strings, {len(uniq)} unique")
     logging.info(f"Cache has {len(cache)} entries, {len(missing)} strings need translation")
@@ -1466,6 +1543,7 @@ def main():
                     cache[s] = t
                 i += batch_size
                 print(f"Progress: {min(i, len(missing))}/{len(missing)}")
+ main
 
     with open(args.cache, "w", encoding="utf-8") as f:
         json.dump(cache, f, ensure_ascii=False, indent=2)

@@ -1,3 +1,6 @@
+feature/webhook-progress-tracking
+run-*/
+.env
 # Python
 __pycache__/
 *.py[cod]
@@ -83,3 +86,4 @@ translation_cache*.json
 *.csv
 *.log
 prompt*.md
+main

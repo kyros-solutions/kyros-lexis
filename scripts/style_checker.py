@@ -28,6 +28,8 @@ def create_style_checker_prompt(translations: List[str], glossary: Dict[str, str
     
     style_guide = get_style_guide()
     
+feature/webhook-progress-tracking
+
 def create_style_checker_prompt_v2(glossary: Optional[Dict[str, str]] = None, deck_tone: Optional[Dict[str, Any]] = None) -> str:
     """Create prompt for style checking with JSON diagnostics output."""
     
@@ -48,6 +50,7 @@ def create_style_checker_prompt_v2(glossary: Optional[Dict[str, str]] = None, de
     
     style_guide = get_style_guide()
     
+ main
     return f"""You are a style reviewer for marketing slide translations. Review the provided English translations and return ONLY a JSON object with style diagnostics.
 
 Use moderate creativity and variation in your analysis (temperature=0.7). Provide consistent but not overly rigid corrections.
@@ -308,13 +311,12 @@ def check_tone_drift(client, translations: List[str], deck_tone: Dict[str, Any])
         response = client.chat.completions.create(
             model="gpt-4o",
             messages=[
-                {"role": "system", "content": "You are a linguistic analyst specializing in Japanese to English translation quality."},
+                {"role": "system", "content": "You are a linguistic analyst specializing in Japanese to English translation quality. Return ONLY a valid JSON object. No prose."},
                 {"role": "user", "content": prompt}
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.0
+            ]
         )
-        return json.loads(response.choices[0].message.content)
+        content = response.choices[0].message.content
+        return json.loads(content)
     except Exception as e:
         print(f"Error calling OpenAI API for tone drift check: {e}", file=sys.stderr)
         return {}
@@ -457,10 +459,13 @@ def model_style_check(client, translations: List[str],
         )
         
         content = getattr(response, "output_text", None)
-        if content and callable(content):
-            content = content()
-        elif hasattr(response, 'choices') and response.choices:
+        if callable(content): content = content()
+        if not content and getattr(response, "choices", None):
             content = response.choices[0].message.content
+        if not content and getattr(response, "output", None):
+            try: content = response.output[0].content[0].text
+            except Exception: content = None
+        content = (content or "").strip()
         
         return json.loads(content) if content else {"style": {}}
         
