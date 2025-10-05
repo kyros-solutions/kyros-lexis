@@ -37,11 +37,29 @@ on:
         description: "Optional: slide range to translate, e.g. 1-6"
         required: false
         type: string
+  pull_request:
+    types: [opened]
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
+  triage:
+    if: github.event_name == 'pull_request' && github.event.action == 'opened'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run PR Triage
+        run: python scripts/triage_pr.py --pr-number ${{ github.event.number }} --post-to-gh
+
   translate:
     runs-on: ubuntu-latest
     env:
@@ -154,6 +172,18 @@ jobs:
         run: |
           python scripts/upload_to_drive.py
 
+      - name: Run DOCX smoke test
+        run: python scripts/smoke_translate_docx.py --input tests/simple_japanese.docx --output tmp/smoke_output.docx
+
+      - name: Collect smoke artifacts
+        run: |
+          RUN_ID=${GITHUB_RUN_ID}
+          mkdir -p artifacts/${RUN_ID}/
+          cp tmp/smoke_out/* artifacts/${RUN_ID}/ 2>/dev/null || true
+          if [ -d "artifacts/set2" ]; then
+            cp artifacts/set2/* artifacts/${RUN_ID}/
+          fi
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -167,3 +197,4 @@ jobs:
             scripts/translate_pptx_inplace.py
             scripts/audit_pptx_jp_count.py
             scripts/upload_to_drive.py
+            artifacts/

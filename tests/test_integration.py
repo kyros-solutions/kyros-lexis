@@ -6,6 +6,7 @@ Tests the complete flow from API upload to translation completion.
 """
 
 import asyncio
+import contextlib
 import csv
 import json
 import os
@@ -285,7 +286,7 @@ class TestTranslationIntegration:
             time.sleep(1)
 
             # Check job status
-            status_response = client.get(f"/api/translate/translate/{job_id}")
+            status_response = client.get(f"/api/translate/{job_id}")
             status_data = status_response.json()
             assert status_data["status"] == "failed"
             assert "error" in status_data
@@ -347,7 +348,7 @@ class TestTranslationIntegration:
 
                 with open(sample_docx_content, 'rb') as f:
                     response = client.post(
-                        "/api/translate/translate",
+                        "/api/translate",
                         files={"file": ("test.docx", f, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")}
                     )
 
@@ -458,8 +459,24 @@ async def test_orchestrator_integration():
     if not test_docx.exists():
         pytest.skip("Test fixture not available")
 
-    # Mock the batch translation
-    with patch('scripts.translate_pptx_inplace.translate_batch') as mock_translate:
+    # Mock the orchestrator's batch translation hook; prefer the DOCX helper but fall back
+    # to the PPTX implementation in older branches.
+    with contextlib.ExitStack() as stack:
+        try:
+            mock_translate = stack.enter_context(
+                patch(
+                    'backend.translation_orchestrator.orchestrator._call_batch_translation',
+                    new_callable=AsyncMock,
+                )
+            )
+        except (AttributeError, ModuleNotFoundError):
+            mock_translate = stack.enter_context(
+                patch(
+                    'scripts.translate_pptx_inplace.translate_batch',
+                    new_callable=AsyncMock,
+                )
+            )
+
         mock_translate.return_value = ["This is a translated text."]
 
         result = await orchestrator.translate_document(
